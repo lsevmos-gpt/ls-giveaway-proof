@@ -1,0 +1,122 @@
+name: Witness publication of giveaway policy or snapshot
+run-name: LS-50-2026-27 witness ${{ inputs.kind }} ${{ inputs.sha256 }}
+concurrency:
+  group: ls-50-2026-27-official-witness
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: policy before registration; snapshot after freezing
+        required: true
+        type: choice
+        options: [policy, snapshot]
+      sha256:
+        description: SHA-256 shown on the public page for the selected kind
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  witness:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify the publicly served commitment before its deadline
+        id: commitment
+        env:
+          EXPECTED_SHA: ${{ inputs.sha256 }}
+          WITNESS_KIND: ${{ inputs.kind }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import urllib.request
+
+          def canonical(value):
+              return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+
+          sha = os.environ['EXPECTED_SHA']
+          kind = os.environ['WITNESS_KIND']
+          assert re.fullmatch(r'[0-9a-f]{64}', sha)
+          assert kind in ('policy', 'snapshot')
+          # A second successful witness for the same campaign/kind is not permitted.
+          req = urllib.request.Request(
+              'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + '/actions/workflows/witness-giveaway.yml/runs?branch=main&status=success&per_page=100',
+              headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+          with urllib.request.urlopen(req, timeout=30) as response:
+              history = json.load(response)
+          assert history['total_count'] <= 100
+          assert not any(run.get('display_title', '').startswith('LS-50-2026-27 witness ' + kind + ' ') for run in history['workflow_runs'])
+          url = 'https://promo.liniyasporta.ru/new-year-giveaway/api.php?action=results'
+          request = urllib.request.Request(url, headers={'Cache-Control': 'no-cache'})
+          with urllib.request.urlopen(request, timeout=30) as response:
+              assert response.url == url and response.headers.get_content_type() == 'application/json'
+              data = json.load(response)
+          manifest = data['manifest']
+          digest = hashlib.sha256(canonical(manifest)).hexdigest()
+          assert digest == data['manifest_sha256']
+          assert manifest['algorithm'] == 'LS-GIVEAWAY-V2'
+          assert manifest['campaign_id'] == 'LS-50-2026-27' and manifest['selection'] == 'single_weighted_pool'
+          assert manifest['prize_fund'] == {'graphite': 25, 'fitness': 25}
+          assert manifest['max_weight'] == 10
+          assert manifest['shortfall_policy'] == 'award_one_per_eligible_up_to_50'
+          assert manifest['chain'] == '8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce'
+          assert manifest['draw_at'] == 1595431050 + (manifest['round'] - 1) * 30
+          # The public repository only contains the precommitted digest.
+          expected_engine = Path('engine.sha256').read_text(encoding='ascii').strip()
+          assert re.fullmatch(r'[0-9a-f]{64}', expected_engine)
+          assert expected_engine == manifest['engine_sha256']
+          assert set(manifest['documents']) == {'rules', 'privacy', 'consent'}
+          for doc in manifest['documents'].values():
+              assert re.fullmatch(r'/new-year-giveaway/[A-Za-z0-9_./-]+', doc['url']) and '..' not in doc['url']
+              doc_url = 'https://promo.liniyasporta.ru' + doc['url']
+              with urllib.request.urlopen(urllib.request.Request(doc_url, headers={'Cache-Control': 'no-cache'}), timeout=20) as response:
+                  assert response.url == doc_url
+                  assert hashlib.sha256(response.read()).hexdigest() == doc['sha256']
+          now = datetime.datetime.now(datetime.timezone.utc)
+          Path('policy.json').write_bytes(canonical(manifest))
+          if kind == 'policy':
+              assert digest == sha and data['phase'] == 'draft'
+              assert now.timestamp() < manifest['registration_start']
+              name = 'giveaway-policy-LS-50-2026-27-' + digest
+          else:
+              assert data['phase'] == 'frozen' and data['snapshot_sha256'] == sha
+              assert now.timestamp() < manifest['draw_at']
+              rows = data['snapshot']
+              assert isinstance(rows, list) and all(list(row) == ['id', 'weight'] for row in rows)
+              assert len({row['id'] for row in rows}) == len(rows)
+              assert all(re.fullmatch(r'LS-\d{8,12}', row['id']) and type(row['weight']) is int and 1 <= row['weight'] <= 10 for row in rows)
+              assert hashlib.sha256(canonical(rows)).hexdigest() == sha
+              Path('snapshot.json').write_bytes(canonical(rows))
+              name = 'giveaway-snapshot-LS-50-2026-27-' + digest + '-' + sha
+          Path('witness.json').write_text(json.dumps({
+              'kind': kind, 'url': url, 'sha256': sha, 'manifest_sha256': digest,
+              'observed_at': now.isoformat(), 'draw_at': manifest['draw_at'],
+              'registration_start': manifest['registration_start'],
+          }))
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('name=' + name + '\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.commitment.outputs.name }}
+          path: |
+            policy.json
+            witness.json
+            snapshot.json
+          if-no-files-found: error
+          retention-days: 90
